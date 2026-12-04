@@ -4,7 +4,6 @@ import jakarta.persistence.*;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import java.time.LocalDateTime;
-import java.util.UUID;
 
 @Entity
 @Table(name = "inbox_events")
@@ -12,13 +11,11 @@ import java.util.UUID;
 @NoArgsConstructor
 public class InboxEvent {
     @Id
-    private UUID id; // ID из таблицы outbox_events
+    private String messageKey; // Вида "uuidСобытия_https://ya.ru"
 
-    @Column(name = "processed_at", nullable = false)
     private LocalDateTime processedAt = LocalDateTime.now();
 
-    public InboxEvent(UUID id) {
-        this.id = id;
+    public InboxEvent(String messageKey) {
+        this.messageKey = messageKey;
     }
 }
-

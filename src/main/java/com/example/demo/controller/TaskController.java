@@ -3,6 +3,7 @@ package com.example.demo.controller;
 import com.example.demo.dto.OutboxEvent;
 import com.example.demo.dto.TaskRequest;
 import com.example.demo.dto.TaskResponse;
+import com.example.demo.repository.CheckResultRepository;
 import com.example.demo.repository.OutboxRepository;
 import com.example.demo.repository.TaskRepository;
 import org.springframework.http.HttpStatus;
@@ -16,14 +17,31 @@ import java.util.UUID;
 public class TaskController {
 
     private final TaskRepository taskRepository;
-    private final OutboxRepository outboxRepository;
-
+    private final OutboxRepository outboxRepository; // Внедряем твой outbox
+    private final CheckResultRepository checkResultRepository;
     // Конструктор внедрения зависимостей для двух репозиториев
-    public TaskController(TaskRepository taskRepository, OutboxRepository outboxRepository) {
+    public TaskController(TaskRepository taskRepository, OutboxRepository outboxRepository, CheckResultRepository checkResultRepository) {
         this.taskRepository = taskRepository;
         this.outboxRepository = outboxRepository;
+        this.checkResultRepository = checkResultRepository;
     }
+    // Внедряем CheckResultRepository в конструктор TaskController и добавляем метод:
 
+    @GetMapping("/{taskId}")
+    public ResponseEntity<?> getTaskStatus(@PathVariable UUID taskId) {
+        var taskOpt = taskRepository.findById(taskId);
+        if (taskOpt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+
+        var results = checkResultRepository.findByTaskId(taskId);
+
+        // Возвращаем и статус самой задачи, и список всех проверенных сайтов!
+        return ResponseEntity.ok(java.util.Map.of(
+                "task", taskOpt.get(),
+                "results", results
+        ));
+    }
     @PostMapping
     @Transactional // Гарантирует, что и задача, и outbox запишутся вместе
     public ResponseEntity<TaskResponse> createTask(@RequestBody TaskRequest request) {
@@ -38,13 +56,15 @@ public class TaskController {
         // 2. СОХРАНЯЕМ В БАЗУ. После этой строчки в savedTask появится реальный ID из базы!
         TaskResponse savedTask = taskRepository.save(task);
 
-            OutboxEvent event = new OutboxEvent();
+        // 3. Проходим циклом по пришедшим URL и пишем логику Outbox
 
-            event.setTaskId(savedTask.getTask_id());
-            event.setUrls(request.getUrls());
-            event.setStatus("QUEUED");
+        OutboxEvent event = new OutboxEvent();
 
-            outboxRepository.save(event);
+        event.setTaskId(savedTask.getTask_id());
+        event.setUrls(request.getUrls());
+        event.setStatus("QUEUED"); // Твой стандарт статуса
+
+        outboxRepository.save(event);
 
 
         // 4. Возвращаем клиенту объект savedTask, там уже будет красивый ID, а не null

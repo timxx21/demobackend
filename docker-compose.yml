@@ -18,7 +18,20 @@ services:
     ports:
       - "6379:6379"
 
+  app-backend:
+    build: .
+    container_name: health_checker_app
+    ports:
+      - "8080:8080"
+    environment:
+      # Передаем имена контейнеров вместо localhost!
+      DB_HOST: postgres-db
+      DB_PORT: 5432
+      REDIS_HOST: redis-broker
+    depends_on:
+      - postgres-db
+      - redis-broker
+    restart: on-failure # Если база поднимается дольше Спринга — контейнер сам перезапустится
+
 volumes:
   pgdata:
-
-
