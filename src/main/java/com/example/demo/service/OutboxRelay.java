@@ -29,12 +29,12 @@ public class OutboxRelay {
 
         for (OutboxEvent event : pendingEvents) {
             try {
-                // Внутри цикла for (OutboxEvent event : pendingEvents) в OutboxRelay.java:
-                for (String url : event.getUrls()) {
-                    // Упаковываем ID события (для Inbox), ID задачи и сам URL в одно сообщение
-                    String message = event.getId() + "|" + event.getTaskId() + "|" + url;
-                    redisTemplate.opsForList().leftPush("task-queue", message);
+                List<String> urls = event.getUrls();
+                for (int i = 0; i < urls.size(); i++) {
+                    String payload = event.getId() + "|" + event.getTaskId() + "|" + i + "|" + urls.get(i) + "|0";
+                    redisTemplate.opsForList().leftPush("task-queue", payload);
                 }
+
 
                 // 3. Если Redis принял пакет — меняем статус в PostgreSQL на PROCESSED
                 event.setStatus("PROCESSED");

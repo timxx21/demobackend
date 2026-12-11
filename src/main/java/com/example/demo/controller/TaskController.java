@@ -10,6 +10,8 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -47,23 +49,19 @@ public class TaskController {
     public ResponseEntity<TaskResponse> createTask(@RequestBody TaskRequest request) {
 
         // 1. Собираем объект задачи. Передаем null в ID (база сгенерирует сама)
+        List<String> uniqueUrls = new java.util.ArrayList<>(new java.util.LinkedHashSet<>(request.getUrls()));
+
         TaskResponse task = new TaskResponse(
                 null,
                 "QUEUED",
-                request.getUrls().size()
+                uniqueUrls.size()
         );
-
-        // 2. СОХРАНЯЕМ В БАЗУ. После этой строчки в savedTask появится реальный ID из базы!
         TaskResponse savedTask = taskRepository.save(task);
 
-        // 3. Проходим циклом по пришедшим URL и пишем логику Outbox
-
         OutboxEvent event = new OutboxEvent();
-
         event.setTaskId(savedTask.getTask_id());
-        event.setUrls(request.getUrls());
-        event.setStatus("QUEUED"); // Твой стандарт статуса
-
+        event.setUrls(uniqueUrls);
+        event.setStatus("QUEUED");
         outboxRepository.save(event);
 
 

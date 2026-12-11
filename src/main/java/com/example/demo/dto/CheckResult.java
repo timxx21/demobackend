@@ -21,5 +21,7 @@ public class CheckResult {
 
     private int statusCode;
     private boolean isAvailable;
+    private int retryCount;
+    private String errorMessage;
     private LocalDateTime checkedAt = LocalDateTime.now();
 }

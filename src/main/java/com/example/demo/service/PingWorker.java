@@ -1,95 +1,113 @@
 package com.example.demo.service;
 
-import com.example.demo.dto.CheckResult;
 import com.example.demo.dto.InboxEvent;
-import com.example.demo.repository.CheckResultRepository;
 import com.example.demo.repository.InboxRepository;
-import com.example.demo.repository.TaskRepository;
+import jakarta.annotation.PreDestroy;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @Service
 public class PingWorker {
 
+    private static final String MAIN_QUEUE = "task-queue";
+    private static final String DLQ_NAME = "task-queue-dlq";
+    private static final int MAX_ATTEMPTS = 3;
+
     private final StringRedisTemplate redisTemplate;
     private final InboxRepository inboxRepository;
-    private final CheckResultRepository checkResultRepository;
-    private final TaskRepository taskRepository;
     private final HealthCheckService healthCheckService;
+    private final TaskCompletionService completionService;
+
+    private final ExecutorService workerPool = Executors.newFixedThreadPool(5);
+    private final ExecutorService networkPool = Executors.newFixedThreadPool(10);
 
     public PingWorker(StringRedisTemplate redisTemplate,
                       InboxRepository inboxRepository,
-                      CheckResultRepository checkResultRepository,
-                      TaskRepository taskRepository,
-                      HealthCheckService healthCheckService) {
+                      HealthCheckService healthCheckService,
+                      TaskCompletionService completionService) {
         this.redisTemplate = redisTemplate;
         this.inboxRepository = inboxRepository;
-        this.checkResultRepository = checkResultRepository;
-        this.taskRepository = taskRepository;
         this.healthCheckService = healthCheckService;
+        this.completionService = completionService;
     }
 
-    @Scheduled(fixedDelay = 2000) // Опрашиваем Redis каждые 2 секунды
+    @Scheduled(fixedDelay = 2000)
     public void consumeFromRedis() {
-        // 1. Забираем сообщение с правого края списка (принцип FIFO: leftPush -> rightPop)
-        String message = redisTemplate.opsForList().rightPop("task-queue");
-
-        if (message == null) {
-            return; // Очередь пуста
+        for (int i = 0; i < 10; i++) {
+            String rawPayload = redisTemplate.opsForList().rightPop(MAIN_QUEUE);
+            if (rawPayload == null) {
+                break;
+            }
+            workerPool.submit(() -> handlePayload(rawPayload));
         }
+    }
 
-        // Парсим сообщение вида "eventId|taskId|url"
-        String[] parts = message.split("\\|");
-        String eventId = parts[0];
-        UUID taskId = UUID.fromString(parts[1]);
-        String url = parts[2];
-
-        // 2. TRANSACTIONAL INBOX: Защита от дублей
-        String uniqueKey = eventId + "_" + url;
-        if (!trySaveToInbox(uniqueKey)) {
-            System.out.println("[INBOX] Дубль сообщения отброшен: " + uniqueKey);
+    private void handlePayload(String rawPayload) {
+        String[] segments = rawPayload.split("\\|");
+        if (segments.length < 4) {
             return;
         }
 
-        // 3. РЕАЛЬНЫЙ ПИНГ СЕТИ
-        System.out.println("[WORKER] Вычитал из Redis и пингую: " + url);
-        int statusCode = healthCheckService.pingUrl(url);
+        String eventId = segments[0];
+        UUID taskId = UUID.fromString(segments[1]);
+        String itemIndex = segments[2];
+        String targetUrl = segments[3];
+        int currentAttempt = segments.length >= 5 ? Integer.parseInt(segments[4]) : 0;
 
-        // 4. СОХРАНЕНИЕ РЕЗУЛЬТАТА В БД
-        saveResultAndCheckCompletion(taskId, url, statusCode);
+        String inboxKey = eventId + "_" + itemIndex + "_" + targetUrl;
+        if (!claimInInbox(inboxKey)) {
+            return;
+        }
+
+        int httpCode = CompletableFuture
+                .supplyAsync(() -> healthCheckService.pingUrl(targetUrl), networkPool)
+                .join();
+
+        if (httpCode == 0) {
+            int nextAttempt = currentAttempt + 1;
+            if (nextAttempt < MAX_ATTEMPTS) {
+                inboxRepository.deleteById(inboxKey);
+                String retryPayload = eventId + "|" + taskId + "|" + itemIndex + "|" + targetUrl + "|" + nextAttempt;
+                redisTemplate.opsForList().leftPush(MAIN_QUEUE, retryPayload);
+            } else {
+                String dlqPayload = eventId + "|" + taskId + "|" + itemIndex + "|" + targetUrl + "|" + nextAttempt;
+                redisTemplate.opsForList().leftPush(DLQ_NAME, dlqPayload);
+                completionService.recordOutcome(
+                        taskId,
+                        targetUrl,
+                        0,
+                        nextAttempt,
+                        "Timeout or connection refused after " + MAX_ATTEMPTS + " attempts"
+                );
+            }
+            return;
+        }
+
+        completionService.recordOutcome(taskId, targetUrl, httpCode, currentAttempt + 1, null);
     }
 
-    private boolean trySaveToInbox(String key) {
+
+    private boolean claimInInbox(String key) {
+        if (inboxRepository.existsById(key)) {
+            return false;
+        }
         try {
             inboxRepository.saveAndFlush(new InboxEvent(key));
             return true;
-        } catch (Exception e) {
-            return false; // Ключ уже есть в БД
+        } catch (Exception ex) {
+            return false;
         }
     }
 
-    @Transactional
-    public void saveResultAndCheckCompletion(UUID taskId, String url, int statusCode) {
-        // Сохраняем факт проверки
-        CheckResult result = new CheckResult();
-        result.setTaskId(taskId);
-        result.setUrl(url);
-        result.setStatusCode(statusCode);
-        result.setAvailable(statusCode >= 200 && statusCode < 400);
-        checkResultRepository.save(result);
-
-        // Проверяем: если количество проверенных сайтов совпало с общим числом в задаче -> закрываем задачу!
-        taskRepository.findById(taskId).ifPresent(task -> {
-            long processedCount = checkResultRepository.countByTaskId(taskId);
-            if (processedCount >= task.getUrls_count()) {
-                task.setStatus("COMPLETED");
-                taskRepository.save(task);
-                System.out.println("[WORKER] Задача " + taskId + " ПОЛНОСТЬЮ ЗАВЕРШЕНА (COMPLETED)!");
-            }
-        });
+    @PreDestroy
+    public void shutdownPools() {
+        workerPool.shutdown();
+        networkPool.shutdown();
     }
 }
